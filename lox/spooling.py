@@ -10,6 +10,7 @@ import jax.extend
 import jax.numpy as jnp
 from jax import ShapeDtypeStruct
 from jax._src import source_info_util
+from jax._src.core import JaxprEqnContext
 from jax.core import ShapedArray
 from jax.extend.core import ClosedJaxpr, Jaxpr, JaxprEqn, Literal, Var
 
@@ -136,10 +137,37 @@ def make_spooled_jaxpr(
     return make_jaxpr_f
 
 
+def _context() -> JaxprEqnContext:
+    """The context JAX gives an equation traced now, under the current mesh."""
+    try:
+        return JaxprEqnContext()
+    except TypeError:
+        return JaxprEqnContext(None, jax.config.jax_threefry_partitionable)
+
+
+def _settle(x):
+    """Moves x onto the context mesh, the way ``auto_axes`` returns its outputs."""
+    mesh = jax.sharding.get_abstract_mesh()
+    if jax.typeof(x).sharding.mesh == mesh:
+        return x
+    return jax.sharding.reshard(x, jax.P())
+
+
 def _apply(f: Callable, ctx, *invars: Any) -> tuple[JaxprEqn, Any]:
-    """Creates a call_p equation that applies f to invars."""
+    """Creates a call_p equation that applies f to invars under ctx's mesh.
+
+    Inputs traced under another mesh, such as logs from inside ``auto_axes``,
+    are first moved onto ctx's mesh.
+    """
     invars_avals = jax.tree.map(lambda invar: invar.aval, invars)
-    closed_jaxpr_f, shape_f = jax.make_jaxpr(f, return_shape=True)(*invars_avals)
+
+    def settled(*args):
+        return f(*jax.tree.map(_settle, args))
+
+    with jax.sharding.use_abstract_mesh(ctx.cur_abstract_mesh):
+        closed_jaxpr_f, shape_f = jax.make_jaxpr(settled, return_shape=True)(
+            *invars_avals
+        )
     structure_f = jax.tree.structure(shape_f)
     jaxpr_f = closed_jaxpr_f.jaxpr
     const_literals = [Literal(c, jax.typeof(c)) for c in closed_jaxpr_f.consts]
@@ -177,6 +205,7 @@ def spool_jaxpr(
     argnames: str | Iterable[str] | None,
     tags: str | Iterable[str] | None,
     unify: bool = False,
+    ctx: JaxprEqnContext | None = None,
 ) -> tuple[Jaxpr, logdict]:
     """
     Spools the logs from a jaxpr, extracting logs and their shapes from each equation.
@@ -188,10 +217,13 @@ def spool_jaxpr(
             spooled.
         tags (str | Iterable[str] | None): An optional list of tags to filter the logs.
         unify (bool): Whether to unify divergent cond branch logs.
+        ctx (JaxprEqnContext | None): The context the jaxpr was traced under,
+            which is the context of the equation that owns it. Defaults to the
+            current context, for a jaxpr traced just before spooling.
     Returns:
         tuple[Jaxpr, logdict]: The new jaxpr with log outputs and the logs.
     """
-    ctx = jaxpr.eqns[0].ctx if jaxpr.eqns else None
+    ctx = _context() if ctx is None else ctx
 
     def spool_lox_p(eqn: JaxprEqn) -> logdict:
         logs_eqn = jax.tree.unflatten(eqn.params["structure"], eqn.invars)
@@ -200,7 +232,7 @@ def spool_jaxpr(
     def spool_scan_p(eqn: JaxprEqn) -> tuple[JaxprEqn, logdict, list[JaxprEqn]]:
         inner_closed = eqn.params["jaxpr"]
         new_inner_jaxpr, logs_jaxpr = spool_jaxpr(
-            inner_closed.jaxpr, argnames, tags, unify
+            inner_closed.jaxpr, argnames, tags, unify, eqn.ctx
         )
 
         if not logs_jaxpr:
@@ -208,7 +240,7 @@ def spool_jaxpr(
 
         logs_jaxpr_avals = jax.tree.map(lambda x: x.aval, logs_jaxpr)
         logs_scan_avals = jax.tree.map(
-            lambda aval: ShapedArray((eqn.params["length"],) + aval.shape, aval.dtype),
+            lambda aval: jax._src.core.unmapped_aval(eqn.params["length"], 0, aval),
             logs_jaxpr_avals,
         )
         logs_scan = jax.tree.map(lambda aval: Var(aval=aval), logs_scan_avals)
@@ -235,7 +267,7 @@ def spool_jaxpr(
                 logs_scan,
             )
 
-        unstack_eqn, logs_eqn = _apply(unstack, ctx, logs_scan)
+        unstack_eqn, logs_eqn = _apply(unstack, eqn.ctx, logs_scan)
         return new_eqn, logs_eqn, [unstack_eqn]
 
     def spool_cond_p(eqn: JaxprEqn) -> tuple[JaxprEqn, logdict, list[JaxprEqn]]:
@@ -244,7 +276,7 @@ def spool_jaxpr(
         logs_branches = []
         for branch in branches:
             new_branch_jaxpr, logs_branch = spool_jaxpr(
-                branch.jaxpr, argnames, tags, unify
+                branch.jaxpr, argnames, tags, unify, eqn.ctx
             )
             new_branches.append(ClosedJaxpr(new_branch_jaxpr, branch.consts))
             logs_branches.append(logs_branch)
@@ -285,7 +317,7 @@ def spool_jaxpr(
                     ordered_vars.append(logs_branch[key])
                 else:
                     ref_aval = next(lb[key].aval for lb in logs_branches if key in lb)
-                    fill_eqn, fill_var = _make_fill_eqn(ref_aval, ctx)
+                    fill_eqn, fill_var = _make_fill_eqn(ref_aval, eqn.ctx)
                     extra_eqns.append(fill_eqn)
                     ordered_vars.append(fill_var)
             num_log_leaves = len(jax.tree.leaves(logs_branch))
@@ -303,9 +335,8 @@ def spool_jaxpr(
         logs_eqn = logdict(
             {
                 key: Var(
-                    aval=ShapedArray(
-                        next(lb[key].aval for lb in logs_branches if key in lb).shape,
-                        next(lb[key].aval for lb in logs_branches if key in lb).dtype,
+                    aval=next(lb[key].aval for lb in logs_branches if key in lb).update(
+                        weak_type=False
                     )
                 )
                 for key in all_keys
@@ -319,10 +350,10 @@ def spool_jaxpr(
 
     def spool_while_p(eqn: JaxprEqn) -> tuple[JaxprEqn, logdict, list[JaxprEqn]]:
         _, logs_cond = spool_jaxpr(
-            eqn.params["cond_jaxpr"].jaxpr, argnames, tags, unify
+            eqn.params["cond_jaxpr"].jaxpr, argnames, tags, unify, eqn.ctx
         )
         _, logs_body = spool_jaxpr(
-            eqn.params["body_jaxpr"].jaxpr, argnames, tags, unify
+            eqn.params["body_jaxpr"].jaxpr, argnames, tags, unify, eqn.ctx
         )
         if logs_cond or logs_body:
             warnings.warn(
@@ -335,11 +366,11 @@ def spool_jaxpr(
     def spool_jit_p(eqn: JaxprEqn) -> tuple[JaxprEqn, logdict, list[JaxprEqn]]:
         inner_closed = eqn.params["jaxpr"]
         new_inner_jaxpr, logs_jaxpr = spool_jaxpr(
-            inner_closed.jaxpr, argnames, tags, unify
+            inner_closed.jaxpr, argnames, tags, unify, eqn.ctx
         )
         if logs_jaxpr:
             logs_eqn = jax.tree.map(
-                lambda x: Var(aval=ShapedArray(x.aval.shape, x.aval.dtype)), logs_jaxpr
+                lambda x: Var(aval=x.aval.update(weak_type=False)), logs_jaxpr
             )
             const_literals = [Literal(c, jax.typeof(c)) for c in inner_closed.consts]
             call_jaxpr = new_inner_jaxpr.replace(
@@ -358,13 +389,13 @@ def spool_jaxpr(
 
     def spool_call_p(eqn: JaxprEqn) -> tuple[JaxprEqn, logdict, list[JaxprEqn]]:
         new_call_jaxpr, logs_call_jaxpr = spool_jaxpr(
-            eqn.params["call_jaxpr"], argnames, tags, unify
+            eqn.params["call_jaxpr"], argnames, tags, unify, eqn.ctx
         )
         if not logs_call_jaxpr:
             return eqn, logdict({}), []
 
         logs_eqn = jax.tree.map(
-            lambda x: Var(aval=ShapedArray(x.aval.shape, x.aval.dtype)), logs_call_jaxpr
+            lambda x: Var(aval=x.aval.update(weak_type=False)), logs_call_jaxpr
         )
         new_eqn = eqn.replace(
             outvars=[*eqn.outvars, *jax.tree.leaves(logs_eqn)],
@@ -374,13 +405,13 @@ def spool_jaxpr(
 
     def spool_remat_p(eqn: JaxprEqn) -> tuple[JaxprEqn, logdict, list[JaxprEqn]]:
         new_remat_jaxpr, logs_remat_jaxpr = spool_jaxpr(
-            eqn.params["jaxpr"], argnames, tags, unify
+            eqn.params["jaxpr"], argnames, tags, unify, eqn.ctx
         )
         if not logs_remat_jaxpr:
             return eqn, logdict({}), []
 
         logs_eqn = jax.tree.map(
-            lambda x: Var(aval=ShapedArray(x.aval.shape, x.aval.dtype)),
+            lambda x: Var(aval=x.aval.update(weak_type=False)),
             logs_remat_jaxpr,
         )
         new_eqn = eqn.replace(
