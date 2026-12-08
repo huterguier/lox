@@ -215,3 +215,71 @@ def test_spool_jit_with_consts():
 
     _, logs = lox.spool(lambda x: f(x))(1.0)
     assert jnp.allclose(logs["a"], 1.0 + c)
+
+
+def _act(x, key):
+    lox.log({"step": x.sum()})
+    return x + 1, None
+
+
+def _peak(x):
+    lox.log({"peak": x.max()})
+    return x
+
+
+def _positive(x):
+    lox.log({"sign": x.min()})
+    return x
+
+
+def _negative(x):
+    lox.log({"sign": -x.min()})
+    return x
+
+
+def _update(x, key):
+    x, _ = jax.lax.scan(_act, x, jax.random.split(key, 2))
+    x = jax.jit(_peak)(x)
+    x = jax.lax.cond(x.sum() > 0, _positive, _negative, x)
+    lox.log({"update": x.mean()})
+    return x
+
+
+def test_spool_logs_from_inside_auto_axes_under_an_explicit_mesh():
+    mesh = jax.make_mesh((1,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,))
+    update = jax.sharding.auto_axes(_update, out_sharding=jax.P("data"))
+
+    @jax.jit
+    @lox.spool
+    def train(x, key):
+        def step(x, key):
+            return update(x, key), None
+
+        return jax.lax.scan(step, x, jax.random.split(key, 3))[0]
+
+    with jax.set_mesh(mesh):
+        x = jax.sharding.reshard(jnp.zeros(4), jax.P("data"))
+        y, logs = train(x, jax.random.key(0))
+        assert jax.typeof(y).sharding.spec == jax.P("data")
+
+    assert jnp.allclose(logs["step"], jnp.array([0.0, 4.0, 8.0, 12.0, 16.0, 20.0]))
+    assert jnp.allclose(logs["peak"], jnp.array([2.0, 4.0, 6.0]))
+    assert jnp.allclose(logs["sign"], jnp.array([2.0, 4.0, 6.0]))
+    assert jnp.allclose(logs["update"], jnp.array([2.0, 4.0, 6.0]))
+
+
+def test_spool_keeps_the_sharding_of_a_log_under_an_explicit_mesh():
+    mesh = jax.make_mesh((1,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,))
+
+    def f(xs):
+        def step(carry, x):
+            lox.log({"x": x})
+            return carry + x.sum(), None
+
+        return jax.lax.scan(step, 0.0, xs)[0]
+
+    with jax.set_mesh(mesh):
+        xs = jax.sharding.reshard(jnp.ones((3, 4)), jax.P(None, "data"))
+        _, logs = jax.jit(lox.spool(f))(xs)
+        assert jax.typeof(logs["x"]).sharding.spec == jax.P(None, "data")
+    assert logs["x"].shape == (3, 4)

@@ -6,6 +6,12 @@ version carries breaking changes.
 
 ## [Unreleased]
 
+### Fixed
+- `spool` works under an explicit-sharding mesh (`jax.sharding.AxisType.Explicit`), including
+  logs from inside `jax.sharding.auto_axes`. Each nested jaxpr is now spooled under the mesh it
+  was traced under, logs arriving from another mesh are moved onto it with `jax.reshard`, the
+  way `auto_axes` returns its outputs, and spooled logs keep their sharding.
+
 ## [0.4.1] - 2026-10-12
 
 ### Changed
