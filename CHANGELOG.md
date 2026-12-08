@@ -6,6 +6,12 @@ version carries breaking changes.
 
 ## [Unreleased]
 
+### Changed
+- Supports Python 3.11 again. The type aliases in `lox.utils.typing` use `TypeAlias` and
+  `Logger` is generic through `TypeVar`, instead of the Python 3.12 syntax that made
+  `import lox` a `SyntaxError` on 3.11. CI tests Python 3.11 with every JAX version that
+  supports it.
+
 ## [0.4.1] - 2026-10-12
 
 ### Changed

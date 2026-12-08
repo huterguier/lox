@@ -1,8 +1,8 @@
-from typing import Any
+from typing import Any, TypeAlias
 
 import jax
 
-type Array = jax.Array
-type Key = jax.Array
+Array: TypeAlias = jax.Array
+Key: TypeAlias = jax.Array
 
-type PyTree = Any
+PyTree: TypeAlias = Any

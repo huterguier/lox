@@ -2,6 +2,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from functools import wraps
+from typing import Generic, TypeVar
 
 import jax
 
@@ -17,7 +18,10 @@ class LoggerState:
     pass
 
 
-class Logger[TState: LoggerState](ABC):
+TState = TypeVar("TState", bound=LoggerState)
+
+
+class Logger(Generic[TState], ABC):
     @abstractmethod
     def init(self, *args, **kwargs) -> TState:
         pass
