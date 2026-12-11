@@ -146,28 +146,25 @@ def _context() -> JaxprEqnContext:
 
 
 def _settle(x):
-    """Moves x onto the context mesh, the way ``auto_axes`` returns its outputs."""
+    """Moves x onto an explicit context mesh, the way ``auto_axes`` returns its outputs.
+
+    A log traced in an auto region, such as inside ``auto_axes``, carries no
+    sharding in its type, so it is replicated (``P()``) on the explicit mesh.
+    Under an auto or empty context mesh, x is returned as is.
+    """
     mesh = jax.sharding.get_abstract_mesh()
     if jax.typeof(x).sharding.mesh == mesh:
+        return x
+    if jax.sharding.AxisType.Explicit not in mesh.axis_types:
         return x
     return jax.sharding.reshard(x, jax.P())
 
 
 def _apply(f: Callable, ctx, *invars: Any) -> tuple[JaxprEqn, Any]:
-    """Creates a call_p equation that applies f to invars under ctx's mesh.
-
-    Inputs traced under another mesh, such as logs from inside ``auto_axes``,
-    are first moved onto ctx's mesh.
-    """
+    """Creates a call_p equation that applies f to invars under ctx's mesh."""
     invars_avals = jax.tree.map(lambda invar: invar.aval, invars)
-
-    def settled(*args):
-        return f(*jax.tree.map(_settle, args))
-
     with jax.sharding.use_abstract_mesh(ctx.cur_abstract_mesh):
-        closed_jaxpr_f, shape_f = jax.make_jaxpr(settled, return_shape=True)(
-            *invars_avals
-        )
+        closed_jaxpr_f, shape_f = jax.make_jaxpr(f, return_shape=True)(*invars_avals)
     structure_f = jax.tree.structure(shape_f)
     jaxpr_f = closed_jaxpr_f.jaxpr
     const_literals = [Literal(c, jax.typeof(c)) for c in closed_jaxpr_f.consts]
@@ -453,6 +450,9 @@ def spool_jaxpr(
     if logs_eqns:
 
         def combine(logs_eqns):
+            # Logs leave this jaxpr on its mesh, even those logged in an
+            # ``auto_axes`` region inlined into it.
+            logs_eqns = jax.tree.map(_settle, logs_eqns)
             logs_jaxpr = logs_eqns[0]
             for logs_eqn in logs_eqns[1:]:
                 logs_jaxpr += logs_eqn

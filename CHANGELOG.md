@@ -11,6 +11,8 @@ version carries breaking changes.
   logs from inside `jax.sharding.auto_axes`. Each nested jaxpr is now spooled under the mesh it
   was traced under, logs arriving from another mesh are moved onto it with `jax.reshard`, the
   way `auto_axes` returns its outputs, and spooled logs keep their sharding.
+  A log from an `auto_axes` region has no sharding in its type, so it is replicated on the
+  explicit mesh; under an auto mesh, logs from `explicit_axes` keep their sharding.
 
 ## [0.4.1] - 2026-10-12
 
