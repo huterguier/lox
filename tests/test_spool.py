@@ -283,3 +283,40 @@ def test_spool_keeps_the_sharding_of_a_log_under_an_explicit_mesh():
         _, logs = jax.jit(lox.spool(f))(xs)
         assert jax.typeof(logs["x"]).sharding.spec == jax.P(None, "data")
     assert logs["x"].shape == (3, 4)
+
+
+def test_spool_logs_from_auto_axes_in_one_cond_branch_under_an_explicit_mesh():
+    mesh = jax.make_mesh((1,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,))
+
+    def inner(x):
+        lox.log({"a": x.sum()})
+        return x
+
+    def positive(x):
+        return jax.sharding.auto_axes(inner, out_sharding=jax.P())(x)
+
+    def negative(x):
+        lox.log({"a": -x.sum()})
+        return x
+
+    def f(x):
+        return jax.lax.cond(x.sum() > 0, positive, negative, x)
+
+    with jax.set_mesh(mesh):
+        _, logs = jax.jit(lox.spool(f))(jnp.ones(4))
+    assert jnp.allclose(logs["a"], 4.0)
+
+
+def test_spool_keeps_the_sharding_of_an_explicit_axes_log_under_an_auto_mesh():
+    mesh = jax.make_mesh((1,), ("data",), axis_types=(jax.sharding.AxisType.Auto,))
+
+    def inner(x):
+        lox.log({"x": x})
+        return x
+
+    def f(x):
+        return jax.sharding.explicit_axes(inner, in_sharding=jax.P("data"))(x)
+
+    with jax.set_mesh(mesh):
+        _, logs = jax.jit(lox.spool(f))(jnp.ones(4))
+        assert jax.typeof(logs["x"]).sharding.spec == jax.P(None, "data")
