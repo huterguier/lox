@@ -163,7 +163,7 @@ def _settle(x):
 def _apply(f: Callable, ctx, *invars: Any) -> tuple[JaxprEqn, Any]:
     """Creates a call_p equation that applies f to invars under ctx's mesh."""
     invars_avals = jax.tree.map(lambda invar: invar.aval, invars)
-    with jax.sharding.use_abstract_mesh(ctx.cur_abstract_mesh):
+    with ctx.manager:
         closed_jaxpr_f, shape_f = jax.make_jaxpr(f, return_shape=True)(*invars_avals)
     structure_f = jax.tree.structure(shape_f)
     jaxpr_f = closed_jaxpr_f.jaxpr
